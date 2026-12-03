@@ -215,7 +215,43 @@ def aggregate_hourly_profile(
     return out, meta
 
 
+
+def aggregate_hourly_profile_by_day(
+    df: pd.DataFrame,
+    value_col: str,
+    start,
+    end,
+    *,
+    day_col: str,
+    ts_col: str,
+    agg: str = "mean",
+    mask: Optional[pd.Series] = None,
+) -> pd.DataFrame:
+    """
+    Hourly profile (hour 0-23) over the local calendar days in [start, end] (inclusive).
+
+    Day assignment comes from `day_col` (local calendar day, end-of-hour convention
+    already applied). The hour of day is derived from the local timestamp `ts_col`:
+    stamp 01:00 -> hour 0, ..., stamp 00:00 -> hour 23.
+    Days without exactly 24 rows (DST switch days, incomplete edge days) are excluded.
+    This is checked on the full df, before `mask` is applied.
+    """
+    day = df[day_col]
+    hour = (df[ts_col].dt.hour - 1) % 24
+
+    full_day = day.groupby(day).transform("size") == 24
+    sel = day.between(pd.Timestamp(start), pd.Timestamp(end)) & full_day
+    if mask is not None:
+        assert mask.index.equals(df.index), "mask index does not match df index"
+        sel &= mask
+
+    g = df.loc[sel, value_col].groupby(hour[sel])
+    out = pd.DataFrame({"value": g.agg(agg), "n": g.count()})
+    return out.reindex(range(24)).rename_axis("hour").reset_index()
+
+
 __all__ = ["make_weekday_mask", 
-               "get_local_dst_switch_dates"
-                "aggregate_hourly_profile"
+               "get_local_dst_switch_dates",
+                "aggregate_hourly_profile",
+                "aggregate_hourly_profile_by_day"
 ]
