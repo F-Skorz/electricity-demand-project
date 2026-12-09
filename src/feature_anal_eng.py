@@ -9,71 +9,44 @@
 from __future__ import annotations
 import numpy as np
 import pandas as pd
+import warnings
 
-
-def add_innerness_and_outerness(df: pd.DataFrame, flag_col: str) -> pd.DataFrame:
+def add_innerness_and_outerness(df, flag_col, *, before=None, after=None):
     """
-    Return a copy of `df` with four new numeric columns quantifying the
-    'innerness' and 'outerness' of flagged sequences in `flag_col`.
+    Return a copy of `df` (one row per consecutive day) with four columns
+    giving each day's 1-based position inside its block of equal flags:
 
-    The function treats entries outside the DataFrame as the *opposite* flag value,
-    ensuring that contiguous blocks at the boundaries are properly closed.
+    - `<flag_col>_backw_innerness`: days since block start (1 = first day), inside 1-blocks, else 0
+    - `<flag_col>_forw_innerness`:  days until block end   (1 = last day),  inside 1-blocks, else 0
+    - `<flag_col>_backw_outerness`, `<flag_col>_forw_outerness`:  same for 0-blocks
 
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Input DataFrame containing a binary (0/1) flag column.
-    flag_col : str
-        Name of the column with 0/1 entries.
-
-    Returns
-    -------
-    pd.DataFrame
-        Copy of the input DataFrame with four new numeric columns:
-        - `<flag_col>_backw_innerness`: distance since last 0 (inside 1-blocks)
-        - `<flag_col>_forw_innerness`: distance until next 0 (inside 1-blocks)
-        - `<flag_col>_backw_outerness`: distance since last 1 (inside 0-blocks)
-        - `<flag_col>_forw_outerness`: distance until next 1 (inside 0-blocks)
+    `before` / `after`: number of days by which the block touching the first /
+    last row continues beyond the data (known from outside). `0` accepts the
+    boundary as the block's end; `None` does the same but warns, since the
+    boundary counts are then only lower bounds.
     """
     if flag_col not in df.columns:
-        raise KeyError(f"Column '{flag_col}' not found in DataFrame.")
+        raise KeyError(f"There does not seem to be a '{flag_col}' in DataFrame '{df}'.")
+    assert df[flag_col].isin([0, 1]).all(), f"{flag_col} must contain only 0 and 1, but no NaN values."
+
+    for side, val in (("start", before), ("end", after)):
+        if val is None:
+            warnings.warn(f"Block at data {side} is cut off; counts there are lower bounds. "
+                          f"Pass {'before' if side == 'start' else 'after'}=<days> (or 0) to silence.")
+    before, after = before or 0, after or 0
 
     flags = df[flag_col].to_numpy()
-    n = len(flags)
-    idx = np.arange(n)
+    padded = pd.Series(np.concatenate([np.full(before, flags[0]), flags, np.full(after, flags[-1])]))
+    run = (padded != padded.shift()).cumsum()
+    backw = padded.groupby(run).cumcount().to_numpy() + 1
+    forw = padded.groupby(run).cumcount(ascending=False).to_numpy() + 1
+    sl = slice(before, before + len(flags))      # cut the padding off again
+    backw, forw = backw[sl], forw[sl]
 
-    # --- Helper: compute (k, l) for a given target value ---
-    def compute_innerness_for_value(target_value: int) -> np.ndarray:
-        # Mark positions of the opposite value
-        opposite_mask = flags != target_value
-        sparse_idx = np.where(opposite_mask, idx, np.nan)
+    out = df.copy()
+    for name, target in (("innerness", 1), ("outerness", 0)):
+        inside = flags == target
+        out[f"{flag_col}_backw_{name}"] = np.where(inside, backw, 0).astype("int16")
+        out[f"{flag_col}_forw_{name}"] = np.where(inside, forw, 0).astype("int16")
+    return out
 
-        # Forward and backward fill to find nearest opposites
-        prev_opposite = pd.Series(sparse_idx).ffill().to_numpy()
-        next_opposite = pd.Series(sparse_idx).bfill().to_numpy()
-
-        # Apply virtual opposite values outside frame
-        prev_opposite = np.where(np.isnan(prev_opposite), -1, prev_opposite)
-        next_opposite = np.where(np.isnan(next_opposite), n, next_opposite)
-
-        # Compute distances to last and next opposite values
-        k = idx - prev_opposite     # backward distance
-        l = next_opposite - idx     # forward distance
-
-        # Zero distances outside target blocks
-        k[flags != target_value] = 0
-        l[flags != target_value] = 0
-        return np.stack([k, l], axis=1).astype(int)
-
-    # --- Compute both inner and outer arrays ---
-    inner_pairs = compute_innerness_for_value(1)
-    outer_pairs = compute_innerness_for_value(0)
-
-    # --- Build output DataFrame copy ---
-    df_copy = df.copy()
-    df_copy[f"{flag_col}_backw_innerness"] = inner_pairs[:, 0]
-    df_copy[f"{flag_col}_forw_innerness"] = inner_pairs[:, 1]
-    df_copy[f"{flag_col}_backw_outerness"] = outer_pairs[:, 0]
-    df_copy[f"{flag_col}_forw_outerness"] = outer_pairs[:, 1]
-
-    return df_copy
